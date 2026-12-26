@@ -1,11 +1,13 @@
 {
   "manifest_version": 3,
   "name": "ProtonMail Labels to Tags",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Synchronizes ProtonMail labels (via Bridge) to Thunderbird tags",
   "author": "Christian Zandee",
   "background": {
-    "scripts": ["background.js"]
+    "scripts": [
+      "background.js"
+    ]
   },
   "icons": {
     "48": "icons/pm-tb-48.png",
