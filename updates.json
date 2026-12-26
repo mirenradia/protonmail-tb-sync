@@ -1,7 +1,12 @@
 {
   "addons": {
     "protonmail-labels-to-tags@zandee.ch": {
-      "updates": []
+      "updates": [
+        {
+          "version": "0.3.0",
+          "update_link": "https://github.com/mirenradia/protonmail-tb-sync/releases/download/v0.3.0/protonmail_labels_to_tags-0.3.0.xpi"
+        }
+      ]
     }
   }
 }
