@@ -74,12 +74,58 @@
       cursor: pointer;
     }
     .checkbox-label input { cursor: pointer; }
+    .hint { color: #6c7086; font-weight: normal; }
+    .checklist {
+      max-height: 110px;
+      overflow-y: auto;
+      border: 1px solid #45475a;
+      border-radius: 6px;
+      background: #313244;
+      padding: 4px 8px;
+      margin-bottom: 6px;
+    }
+    .checklist label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #cdd6f4;
+      margin: 0;
+      padding: 2px 0;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .checklist label input { flex: none; cursor: pointer; }
+    .checklist .empty { font-size: 12px; color: #6c7086; padding: 2px 0; }
+    .btnrow { display: flex; gap: 6px; margin-bottom: 10px; }
+    button.mini {
+      width: auto;
+      padding: 3px 12px;
+      font-size: 11px;
+      font-weight: normal;
+      background: #45475a;
+      color: #cdd6f4;
+    }
   </style>
 </head>
 <body>
   <h2>ProtonMail Labels → Tags</h2>
   <label for="account">ProtonMail Bridge account</label>
   <select id="account"><option value="">Loading…</option></select>
+  <label for="folderList">Folders to sync <span class="hint">(none checked = all)</span></label>
+  <div id="folderList" class="checklist"></div>
+  <div class="btnrow">
+    <button type="button" id="foldersAll" class="mini">All</button>
+    <button type="button" id="foldersNone" class="mini">None</button>
+  </div>
+  <label for="labelList">Labels to sync <span class="hint">(none checked = all)</span></label>
+  <div id="labelList" class="checklist"></div>
+  <div class="btnrow">
+    <button type="button" id="labelsAll" class="mini">All</button>
+    <button type="button" id="labelsNone" class="mini">None</button>
+  </div>
   <button id="syncBtn" disabled>Sync now</button>
   <button id="resetBtn">Cancel sync</button>
   <label class="checkbox-label">

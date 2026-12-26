@@ -15,6 +15,7 @@ Synchronizes ProtonMail labels to local Thunderbird tags. Requires **ProtonMail 
 - Optional auto-sync on Thunderbird start — enable it once in the popup, no further action needed.
 - Shows live progress and a summary in the popup.
 - Remembers your last-used account across sessions.
+- Optionally limit each sync to selected folders and/or labels, per account (remembered across restarts; nothing selected = full sync).
 - Sync is **read-only with respect to ProtonMail** — it only writes Thunderbird-local tags and never touches the server.
 - Auto-update support — this requires signature checking disabled in Thunderbird settings as this extension is not registered with addons.thunderbird.net.
 
@@ -42,13 +43,15 @@ Synchronizes ProtonMail labels to local Thunderbird tags. Requires **ProtonMail 
 
 1. Click the **Sync ProtonMail Labels** button in the Thunderbird toolbar.
 2. Select your ProtonMail Bridge account from the dropdown.
-3. Click **Sync now**.
+3. Optionally tick the **folders** and **labels** to sync below the dropdown (none checked = sync everything). The selection is remembered per account.
+4. Click **Sync now**.
 
 The popup shows live progress and a summary when the sync finishes:
 
 ```
 Done!
-Label folders: 5
+Folders scanned: 1
+Labels scanned: 5
 Messages indexed: 1243
 Messages updated: 87
 ```
@@ -133,6 +136,12 @@ ProtonMail Bridge exposes labels as IMAP subfolders: a message tagged "Work" in 
 - **`syncRunning` / `syncCancelled`** — module-level flags in `background.js`. `syncRunning` prevents a second concurrent sync if the popup is closed and reopened mid-run. `syncCancelled` suppresses `PROGRESS`/`DONE`/`ERROR` messages after the user cancels. Both flags are cleared in a `finally` block. `background.js` is the authoritative owner of `syncInProgress` in `storage.local`; a `browser.runtime.onStartup` listener clears it at Thunderbird launch to recover from crashes.
 - **`MSG_REFRESH_BATCH_SIZE`** — constant (`50`) controlling how many `browser.messages.get()` calls run concurrently when refreshing tag state before each sync phase.
 - **Parallel I/O** — system folder discovery and label folder fetching run concurrently. Individual folder failures return `null`; `skippedFolders` is derived post-hoc by counting `null` entries.
+
+#### Folder and label selections
+
+- **`folderSelection` / `labelSelection`** in `storage.local`, keyed by account id. An empty array means "no limit" — full sync, the default.
+- **Folder selection:** selected folders act as roots and their subfolders are included (via `collectDescendants`). Since `systemIndex` is built only from the selected folders, phases 1 and 2 only touch those folders — messages elsewhere are never tagged or stripped.
+- **Label selection:** only the selected `Labels/*` subfolders are scanned. `managedPmKeys` is the set of `pm_*` keys whose tag name belongs to a selected label (pm_* tags are created with tag name = label name). Phase 1 replaces exactly the managed keys with the current label set, phase 2 strips exactly the managed keys, and `pm_*` tags of non-selected labels are preserved. With no selection, all `pm_*` keys are managed (previous behavior).
 
 #### Folder model
 

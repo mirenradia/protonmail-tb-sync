@@ -13,6 +13,11 @@
  * performs a full scan. pm_* tags for labels removed in ProtonMail are stripped
  * from messages on the next run.
  *
+ * A run can optionally be limited to a per-account subset of folders and labels
+ * (stored in storage.local, see getSelections()). With an active label selection,
+ * only the selected label folders are scanned and only the selected labels' pm_*
+ * tags are managed — pm_* tags of non-selected labels are left untouched.
+ *
  * @requires ProtonMail Bridge (running, account added to Thunderbird via IMAP)
  * @requires Thunderbird 128+ (Manifest V3, browser.folders.query, browser.messages.tags)
  *
@@ -158,10 +163,28 @@ function findLabelsRoot(topLevelFolders) {
 }
 
 /**
+ * Reads the per-account folder and label sync selections from storage.local.
+ *
+ * @param {string} accountId - MailAccount id.
+ * @returns {Promise<{ selectedFolderIds: string[], selectedLabelNames: string[] }>}
+ *   Empty arrays mean "no limit" — sync everything (the default behavior).
+ */
+async function getSelections(accountId) {
+  const { folderSelection = {}, labelSelection = {} } =
+    await browser.storage.local.get(['folderSelection', 'labelSelection']);
+  return {
+    selectedFolderIds: folderSelection[accountId] ?? [],
+    selectedLabelNames: labelSelection[accountId] ?? [],
+  };
+}
+
+/**
  * Runs a full label→tag sync for one IMAP account.
  *
  * Discovers all folders via `browser.folders.query`, separates them into label folders
- * (direct children of the "Labels" root) and system folders (everything else), then:
+ * (direct children of the "Labels" root) and system folders (everything else). If the
+ * account has a folder/label selection stored in storage.local, the scan is limited to
+ * those folders/labels (empty selection = scan everything). Then:
  *   1. Indexes every system-folder message by Message-ID header.
  *   2. Indexes every label-folder message to determine which labels each message carries.
  *   3. Applies the correct pm_* tags to labeled messages (phase 1).
@@ -173,6 +196,8 @@ function findLabelsRoot(topLevelFolders) {
  * @param {(progress: { status: string }) => void} progressCallback - Receives status strings during the sync.
  * @returns {Promise<{
  *   labelFolders: number,
+ *   labelsScanned: number,
+ *   foldersScanned: number,
  *   uniqueMessagesIndexed: number,
  *   messagesUpdated: number,
  *   messagesFailed: number,
@@ -203,11 +228,40 @@ async function syncAccount(accountId, progressCallback) {
     );
   }
 
+  // Per-account selections from the popup. An empty selection means "no limit":
+  // scan everything, exactly as before this feature existed.
+  const { selectedFolderIds, selectedLabelNames } = await getSelections(accountId);
+
   // Label folders fetched via getSubFolders because Bridge's virtual Labels folder
   // exposes children with a parentId that doesn't match labelsRoot.id in query results.
-  const labelFolders = await browser.folders.getSubFolders(labelsRoot.id);
+  // With an active label selection, non-selected label folders are not scanned at all.
+  const allLabelFolders = await browser.folders.getSubFolders(labelsRoot.id);
+  const labelFolders = selectedLabelNames.length > 0
+    ? allLabelFolders.filter(f => selectedLabelNames.includes(f.name))
+    : allLabelFolders;
+
+  // System folders: with an active folder selection, the selected folders act as
+  // roots and their subfolders are included (matching the unfiltered tree walk).
   const systemTopLevel = topLevel.filter(f => f.id !== labelsRoot.id);
-  const systemFolders = systemTopLevel.flatMap(f => [f, ...collectDescendants(f, childrenOf)]);
+  let systemFolders;
+  if (selectedFolderIds.length > 0) {
+    const byId = new Map(allFolders.map(f => [f.id, f]));
+    const roots = selectedFolderIds.map(id => byId.get(id)).filter(Boolean);
+    if (roots.length > 0) {
+      const seen = new Set();
+      systemFolders = roots
+        .flatMap(root => [root, ...collectDescendants(root, childrenOf)])
+        .filter(f => {
+          if (seen.has(f.id)) return false;
+          seen.add(f.id);
+          return true;
+        });
+    }
+  }
+  if (!systemFolders) {
+    // No selection, or every selected folder no longer exists: scan everything.
+    systemFolders = systemTopLevel.flatMap(f => [f, ...collectDescendants(f, childrenOf)]);
+  }
 
   progressCallback({
     status: `Found ${labelFolders.length} label(s), scanning messages…`
@@ -257,6 +311,22 @@ async function syncAccount(accountId, progressCallback) {
   const activeLabels = new Set([...labelIndex.values()].flatMap(s => [...s]));
   const { tagKeyMap, allPmKeys } = await buildTagKeyMap(activeLabels);
 
+  // With an active label selection, only pm_* keys belonging to selected labels are
+  // "managed" by this run (added/replaced in phase 1, stripped in phase 2). pm_* tags
+  // of non-selected labels are preserved. No selection => all pm_* keys are managed.
+  // pm_ tags are created with tag name = label name, so the tag list maps key → label.
+  const selectedLower = new Set(selectedLabelNames.map(n => n.toLowerCase()));
+  const pmKeyToLabelLower = new Map();
+  for (const t of await tagApi.list()) {
+    if (t.key.startsWith('pm_') && t.tag) pmKeyToLabelLower.set(t.key, t.tag.toLowerCase());
+  }
+  for (const [labelName, key] of tagKeyMap) {
+    if (key.startsWith('pm_')) pmKeyToLabelLower.set(key, labelName.toLowerCase());
+  }
+  const managedPmKeys = selectedLower.size === 0
+    ? allPmKeys
+    : new Set([...allPmKeys].filter(k => selectedLower.has(pmKeyToLabelLower.get(k))));
+
   // Refresh tags via messages.get() — messages.list() does not reliably populate
   // MessageHeader.tags on the first call after extension load in TB 128.
   // Covers phase 1 (labeled messages) and phase 2 candidates (unlabeled messages
@@ -269,7 +339,7 @@ async function syncAccount(accountId, progressCallback) {
   for (const [msgId, msgs] of systemIndex) {
     if (labelIndex.has(msgId)) continue;
     for (const msg of msgs) {
-      if ((msg.tags || []).some(k => allPmKeys.has(k))) msgsToRefresh.push(msg);
+      if ((msg.tags || []).some(k => managedPmKeys.has(k))) msgsToRefresh.push(msg);
     }
   }
   const freshTags = new Map(); // messageId → tags[]
@@ -283,8 +353,8 @@ async function syncAccount(accountId, progressCallback) {
     );
   }
 
-  // Phase 1: messages with labels — replace pm_* tags with exactly the current set.
-  // Non-pm_* tags on the message are preserved.
+  // Phase 1: messages with labels — replace the managed pm_* tags with exactly the
+  // current label set. Non-pm_* tags and pm_* tags of non-selected labels are preserved.
   const phase1Promises = [];
   for (const [msgId, labelNames] of labelIndex) {
     const systemMsgs = systemIndex.get(msgId);
@@ -294,7 +364,7 @@ async function syncAccount(accountId, progressCallback) {
 
     for (const msg of systemMsgs) {
       const current = freshTags.get(msg.id) ?? [];
-      const nonPm = current.filter(k => !allPmKeys.has(k));
+      const nonPm = current.filter(k => !managedPmKeys.has(k));
       const desired = [...new Set([...nonPm, ...tagKeys])];
       const currentSet = new Set(current);
       const desiredSet = new Set(desired);
@@ -308,14 +378,15 @@ async function syncAccount(accountId, progressCallback) {
   const phase1Results = await Promise.allSettled(phase1Promises);
   const phase1Failed = phase1Results.filter(r => r.status === 'rejected').length;
 
-  // Phase 2: messages with no labels — strip any stale pm_* tags.
+  // Phase 2: messages with no (selected) labels — strip any stale managed pm_* tags.
+  // pm_* tags of non-selected labels are preserved.
   const phase2Promises = [];
   for (const [msgId, msgs] of systemIndex) {
     if (labelIndex.has(msgId)) continue;
     for (const msg of msgs) {
       const current = freshTags.get(msg.id) ?? msg.tags ?? [];
-      if (!current.some(k => allPmKeys.has(k))) continue;
-      phase2Promises.push(browser.messages.update(msg.id, { tags: current.filter(k => !allPmKeys.has(k)) }));
+      if (!current.some(k => managedPmKeys.has(k))) continue;
+      phase2Promises.push(browser.messages.update(msg.id, { tags: current.filter(k => !managedPmKeys.has(k)) }));
     }
   }
   if (phase2Promises.length) progressCallback({ status: `Stripping stale tags from ${phase2Promises.length} message(s)…` });
@@ -324,6 +395,8 @@ async function syncAccount(accountId, progressCallback) {
 
   return {
     labelFolders: labelFolders.length,
+    labelsScanned: labelFolders.length,
+    foldersScanned: systemFolders.length,
     uniqueMessagesIndexed: systemIndex.size,
     messagesUpdated: phase1Promises.length + phase2Promises.length - phase1Failed - phase2Failed,
     messagesFailed: phase1Failed + phase2Failed,
@@ -380,6 +453,36 @@ browser.runtime.onMessage.addListener(async (msg) => {
   if (msg.type === 'GET_ACCOUNTS') {
     const accounts = await browser.accounts.list();
     return accounts.filter(a => a.type === 'imap').map(a => ({ id: a.id, name: a.name, type: a.type }));
+  }
+
+  if (msg.type === 'GET_FOLDERS') {
+    const folders = await browser.folders.query({ accountId: msg.accountId });
+    const byId = new Map(folders.map(f => [f.id, f]));
+    // Full path ("Inbox", "Folders/Work") via the parentId chain, with a cycle guard.
+    const pathOf = (f) => {
+      const parts = [];
+      let cur = f;
+      const seen = new Set();
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        parts.unshift(cur.name);
+        cur = cur.parentId ? byId.get(cur.parentId) : null;
+      }
+      return parts.join('/');
+    };
+    const topLevel = folders.filter(f => !f.parentId);
+    const labelsRoot = findLabelsRoot(topLevel);
+    const labelFolders = labelsRoot ? await browser.folders.getSubFolders(labelsRoot.id) : [];
+    // The Labels root and its subfolders are label sources, not selectable sync targets.
+    const labelIds = new Set(labelFolders.map(f => f.id));
+    const systemFolders = folders.filter(f =>
+      (!labelsRoot || f.id !== labelsRoot.id) && !labelIds.has(f.id));
+    return {
+      folders: systemFolders
+        .map(f => ({ id: f.id, name: f.name, path: pathOf(f), parentId: f.parentId ?? null }))
+        .sort((a, b) => a.path.localeCompare(b.path)),
+      labels: labelFolders.map(f => f.name).sort((a, b) => a.localeCompare(b)),
+    };
   }
 
   if (msg.type === 'CANCEL_SYNC') {
