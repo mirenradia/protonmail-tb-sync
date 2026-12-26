@@ -14,6 +14,7 @@
  * `labelSelection` maps accountId → [labelName, …]. An empty array means
  * "no limit" (sync everything). Checkboxes are rendered from the account's
  * current folders/labels; stale stored entries simply don't match any checkbox.
+ * `reverseSyncEnabled` maps accountId → boolean (opt-in tags → labels sync).
  *
  * Message protocol (popup → background)
  * --------------------------------------
@@ -41,6 +42,7 @@ const foldersAllBtn = document.getElementById('foldersAll');
 const foldersNoneBtn = document.getElementById('foldersNone');
 const labelsAllBtn = document.getElementById('labelsAll');
 const labelsNoneBtn = document.getElementById('labelsNone');
+const reverseCheckbox = document.getElementById('reverseSync');
 
 /** A sync started more than this many ms ago is treated as stale/crashed. Must match syncStartedAt written by background.js. */
 const SYNC_STALE_MS = 10 * 60 * 1000;
@@ -136,9 +138,10 @@ async function loadPickers() {
   }
   currentFolders = data.folders || [];
   currentLabels = data.labels || [];
-  const stored = await browser.storage.local.get(['folderSelection', 'labelSelection']);
+  const stored = await browser.storage.local.get(['folderSelection', 'labelSelection', 'reverseSyncEnabled']);
   const folderSel = new Set(((stored.folderSelection || {})[accountId]) || []);
   const labelSel = new Set(((stored.labelSelection || {})[accountId]) || []);
+  reverseCheckbox.checked = !!((stored.reverseSyncEnabled || {})[accountId]);
   renderChecklist(
     folderListEl,
     currentFolders.map(f => ({ value: f.id, text: f.path || f.name })),
@@ -201,6 +204,20 @@ foldersAllBtn.addEventListener('click', () => setAllChecked(folderListEl, true))
 foldersNoneBtn.addEventListener('click', () => setAllChecked(folderListEl, false));
 labelsAllBtn.addEventListener('click', () => setAllChecked(labelListEl, true));
 labelsNoneBtn.addEventListener('click', () => setAllChecked(labelListEl, false));
+
+/**
+ * Persists the per-account reverse-sync toggle (tags → Proton labels, which writes
+ * to Proton via Bridge). Default off, so the extension stays read-only w.r.t.
+ * ProtonMail unless explicitly enabled.
+ */
+reverseCheckbox.addEventListener('change', async () => {
+  const accountId = accountSelect.value;
+  if (!accountId) return;
+  const data = await browser.storage.local.get(['reverseSyncEnabled']);
+  const all = data.reverseSyncEnabled || {};
+  all[accountId] = reverseCheckbox.checked;
+  await browser.storage.local.set({ reverseSyncEnabled: all });
+});
 
 /**
  * Sends a CANCEL_SYNC message to the background and shows a "Cancelling…" state.
@@ -267,6 +284,12 @@ browser.runtime.onMessage.addListener(msg => {
       `Messages updated: ${r.messagesUpdated}`;
     if (r.foldersSkipped > 0) summary += `\nWarning: ${r.foldersSkipped} folder(s) skipped (read error)`;
     if (r.messagesFailed > 0) summary += `\nWarning: ${r.messagesFailed} message update(s) failed`;
+    if ((r.labelsApplied || 0) > 0 || (r.labelsRemoved || 0) > 0) {
+      summary += `\nLabels applied: ${r.labelsApplied ?? 0}, removed: ${r.labelsRemoved ?? 0}`;
+    }
+    if ((r.conflicts || 0) > 0) summary += `\nWarning: ${r.conflicts} conflict(s) — Thunderbird tags won`;
+    if ((r.reverseFailed || 0) > 0) summary += `\nWarning: ${r.reverseFailed} label operation(s) failed (Bridge reachable?)`;
+    if ((r.labelsNoFolder || 0) > 0) summary += `\nWarning: ${r.labelsNoFolder} label(s) skipped (label folder not found locally)`;
     setStatus(summary);
     syncBtn.disabled = false;
   } else if (msg.type === 'ERROR') {

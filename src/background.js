@@ -18,6 +18,12 @@
  * only the selected label folders are scanned and only the selected labels' pm_*
  * tags are managed — pm_* tags of non-selected labels are left untouched.
  *
+ * Reverse sync (tags → labels) is opt-in per account (reverseSyncEnabled) and writes
+ * to Proton via Bridge: applying a label = messages.copy into Labels/<name>, removing
+ * one = expunging the copy inside the label folder. Direction on conflicts is decided
+ * by change detection against a capped per-account snapshot (syncState), not by
+ * timestamps (neither side has any); conflicts resolve in favour of the Thunderbird tags.
+ *
  * @requires ProtonMail Bridge (running, account added to Thunderbird via IMAP)
  * @requires Thunderbird 128+ (Manifest V3, browser.folders.query, browser.messages.tags)
  *
@@ -163,19 +169,81 @@ function findLabelsRoot(topLevelFolders) {
 }
 
 /**
- * Reads the per-account folder and label sync selections from storage.local.
+ * Reads the per-account sync configuration from storage.local: folder selection,
+ * label selection, and the reverse-sync (tags → labels) toggle.
  *
  * @param {string} accountId - MailAccount id.
- * @returns {Promise<{ selectedFolderIds: string[], selectedLabelNames: string[] }>}
+ * @returns {Promise<{ selectedFolderIds: string[], selectedLabelNames: string[], reverseEnabled: boolean }>}
  *   Empty arrays mean "no limit" — sync everything (the default behavior).
+ *   reverseEnabled defaults to false (extension stays read-only w.r.t. ProtonMail).
  */
 async function getSelections(accountId) {
-  const { folderSelection = {}, labelSelection = {} } =
-    await browser.storage.local.get(['folderSelection', 'labelSelection']);
+  const { folderSelection = {}, labelSelection = {}, reverseSyncEnabled = {} } =
+    await browser.storage.local.get(['folderSelection', 'labelSelection', 'reverseSyncEnabled']);
   return {
     selectedFolderIds: folderSelection[accountId] ?? [],
     selectedLabelNames: labelSelection[accountId] ?? [],
+    reverseEnabled: !!reverseSyncEnabled[accountId],
   };
+}
+
+/** storage.local key holding the per-account sync-state snapshot. */
+const SYNC_STATE_KEY = 'syncState';
+
+/** Max snapshot entries per account; beyond this no snapshot is stored and the
+ *  next run falls back to labels-win (forward-only) because there is no base. */
+const SYNC_STATE_MAX_ENTRIES = 20_000;
+
+/** Folder names whose messages are never touched by the reverse phase — Proton and
+ *  Bridge strip all labels when a message is moved to Trash (Spam likewise). */
+const TRASH_SPAM = new Set(['trash', 'spam']);
+
+/**
+ * Loads the per-account sync-state snapshot: headerMessageId → [labelName, …],
+ * as reconciled at the end of the last successful sync. Returns null when absent.
+ */
+async function loadSyncState(accountId) {
+  const data = await browser.storage.local.get(SYNC_STATE_KEY);
+  return (data[SYNC_STATE_KEY] && data[SYNC_STATE_KEY][accountId]) || null;
+}
+
+/**
+ * Stores the per-account sync-state snapshot. If the snapshot would exceed
+ * SYNC_STATE_MAX_ENTRIES, the account's entry is removed instead (next run then
+ * has no base and falls back to labels-win).
+ */
+async function saveSyncState(accountId, state) {
+  const data = await browser.storage.local.get(SYNC_STATE_KEY);
+  const all = data[SYNC_STATE_KEY] || {};
+  if (Object.keys(state).length > SYNC_STATE_MAX_ENTRIES) {
+    delete all[accountId];
+  } else {
+    all[accountId] = state;
+  }
+  await browser.storage.local.set({ [SYNC_STATE_KEY]: all });
+}
+
+/** Set equality helper. */
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/**
+ * Permanently deletes messages (expunge). Uses the options-object form
+ * ({ deletePermanently: true }, current Thunderbird) and falls back to the
+ * boolean skipTrash form used by Thunderbird 128.
+ *
+ * Used only on message copies inside Labels/* folders, where expunging the
+ * copy makes Bridge remove the label from the message (UnlabelMessages).
+ */
+async function deletePermanently(messageIds) {
+  try {
+    return await browser.messages.delete(messageIds, { deletePermanently: true });
+  } catch (err) {
+    return browser.messages.delete(messageIds, true);
+  }
 }
 
 /**
@@ -189,6 +257,17 @@ async function getSelections(accountId) {
  *   2. Indexes every label-folder message to determine which labels each message carries.
  *   3. Applies the correct pm_* tags to labeled messages (phase 1).
  *   4. Strips stale pm_* tags from messages that no longer carry any label (phase 2).
+ *   5. If the account has reverse sync enabled and a sync-state snapshot exists,
+ *      reconciles tags → labels (phase 3): labels are applied via messages.copy into
+ *      the Labels/<name> folder and removed by expunging the label-folder copy.
+ *
+ * Neither Thunderbird tags nor Proton labels carry application timestamps, so when
+ * reverse sync is enabled, direction is decided by change detection against the
+ * stored per-account snapshot (syncState): per message, if only the tags changed
+ * since the last sync the tags win (phase 3), if only the labels changed the labels
+ * win (phases 1–2), and if both changed it is a conflict — the tags win. At the end
+ * of the run the reconciled state is stored as the new snapshot (capped, see
+ * SYNC_STATE_MAX_ENTRIES; without a snapshot the run is forward-only, labels win).
  *
  * Individual folder or message failures are caught and counted rather than aborting the run.
  *
@@ -201,7 +280,12 @@ async function getSelections(accountId) {
  *   uniqueMessagesIndexed: number,
  *   messagesUpdated: number,
  *   messagesFailed: number,
- *   foldersSkipped: number
+ *   foldersSkipped: number,
+ *   labelsApplied: number,
+ *   labelsRemoved: number,
+ *   conflicts: number,
+ *   reverseFailed: number,
+ *   labelsNoFolder: number
  * }>} Counts summarising the completed sync run.
  * @throws {Error} If no "Labels" folder is found for the account.
  */
@@ -230,7 +314,7 @@ async function syncAccount(accountId, progressCallback) {
 
   // Per-account selections from the popup. An empty selection means "no limit":
   // scan everything, exactly as before this feature existed.
-  const { selectedFolderIds, selectedLabelNames } = await getSelections(accountId);
+  const { selectedFolderIds, selectedLabelNames, reverseEnabled } = await getSelections(accountId);
 
   // Label folders fetched via getSubFolders because Bridge's virtual Labels folder
   // exposes children with a parentId that doesn't match labelsRoot.id in query results.
@@ -282,21 +366,29 @@ async function syncAccount(accountId, progressCallback) {
   const foldersSkipped = systemMsgResults.filter(r => r === null).length
     + labelMsgResults.filter(r => r === null).length;
 
-  // Build systemIndex: headerMessageId → message objects in system folders
+  // Build systemIndex: headerMessageId → message objects in system folders.
+  // msgFolderName records each message's folder name (used to skip Trash/Spam in
+  // the reverse phase — Proton/Bridge strip labels there by design).
   const systemIndex = new Map();
-  for (const msgs of systemMsgArrays) {
-    for (const msg of msgs) {
+  const msgFolderName = new Map();
+  for (let i = 0; i < systemFolders.length; i++) {
+    for (const msg of systemMsgArrays[i]) {
+      msgFolderName.set(msg.id, systemFolders[i].name);
       if (!msg.headerMessageId) continue;
       if (!systemIndex.has(msg.headerMessageId)) systemIndex.set(msg.headerMessageId, []);
       systemIndex.get(msg.headerMessageId).push(msg);
     }
   }
 
-  // Build labelIndex: headerMessageId → Set of label names
+  // Build labelIndex: headerMessageId → Set of label names, and labelCopyIndex:
+  // `${lowerLabelName}\0${headerMessageId}` → the message's id inside that label
+  // folder (needed to expunge the copy when removing a label in the reverse phase).
   const labelIndex = new Map();
+  const labelCopyIndex = new Map();
   for (let i = 0; i < labelFolders.length; i++) {
     for (const msg of labelMsgArrays[i]) {
       if (!msg.headerMessageId) continue;
+      labelCopyIndex.set(`${labelFolders[i].name.toLowerCase()}\0${msg.headerMessageId}`, msg.id);
       if (!labelIndex.has(msg.headerMessageId)) labelIndex.set(msg.headerMessageId, new Set());
       labelIndex.get(msg.headerMessageId).add(labelFolders[i].name);
     }
@@ -316,16 +408,28 @@ async function syncAccount(accountId, progressCallback) {
   // of non-selected labels are preserved. No selection => all pm_* keys are managed.
   // pm_ tags are created with tag name = label name, so the tag list maps key → label.
   const selectedLower = new Set(selectedLabelNames.map(n => n.toLowerCase()));
+  const tagList = await tagApi.list();
   const pmKeyToLabelLower = new Map();
-  for (const t of await tagApi.list()) {
-    if (t.key.startsWith('pm_') && t.tag) pmKeyToLabelLower.set(t.key, t.tag.toLowerCase());
+  const keyToLabelLower = new Map();
+  for (const t of tagList) {
+    if (!t.tag) continue;
+    keyToLabelLower.set(t.key, t.tag.toLowerCase());
+    if (t.key.startsWith('pm_')) pmKeyToLabelLower.set(t.key, t.tag.toLowerCase());
   }
   for (const [labelName, key] of tagKeyMap) {
+    keyToLabelLower.set(key, labelName.toLowerCase());
     if (key.startsWith('pm_')) pmKeyToLabelLower.set(key, labelName.toLowerCase());
   }
   const managedPmKeys = selectedLower.size === 0
     ? allPmKeys
     : new Set([...allPmKeys].filter(k => selectedLower.has(pmKeyToLabelLower.get(k))));
+
+  // Labels eligible for the reverse phase: the selection, or all label folders when
+  // no selection is stored (consistent with the forward direction).
+  const eligibleLabels = selectedLabelNames.length > 0 ? selectedLabelNames : allLabelFolders.map(f => f.name);
+  const eligibleLower = new Set(eligibleLabels.map(n => n.toLowerCase()));
+  const lowerToActual = new Map(allLabelFolders.map(f => [f.name.toLowerCase(), f.name]));
+  const labelFolderByNameLower = new Map(labelFolders.map(f => [f.name.toLowerCase(), f]));
 
   // Refresh tags via messages.get() — messages.list() does not reliably populate
   // MessageHeader.tags on the first call after extension load in TB 128.
@@ -353,10 +457,50 @@ async function syncAccount(accountId, progressCallback) {
     );
   }
 
+  // Set of (lowercased) eligible labels derived from a message list's pre-forward tags.
+  function tagLabelSet(msgs) {
+    const tags = new Set();
+    for (const m of msgs) {
+      for (const k of (freshTags.get(m.id) ?? m.tags ?? [])) tags.add(k);
+    }
+    const out = new Set();
+    for (const k of tags) {
+      const ln = keyToLabelLower.get(k);
+      if (ln && eligibleLower.has(ln)) out.add(ln);
+    }
+    return out;
+  }
+
+  // Reverse-sync ownership via change detection against the stored base snapshot
+  // (neither tags nor labels carry timestamps, so there is no last-write-wins):
+  // per message, tags-changed-only → reverse owns it this run; labels-changed-only →
+  // forward owns it; both changed → conflict, tags win. Without a snapshot (first run
+  // after enabling, or over the cap) the run is forward-only and just records a base.
+  const baseState = reverseEnabled ? await loadSyncState(accountId) : null;
+  const reverseOwned = new Set();
+  let conflicts = 0;
+  if (reverseEnabled && baseState) {
+    for (const [msgId, msgs] of systemIndex) {
+      const fname = (msgFolderName.get(msgs[0].id) || '').toLowerCase();
+      if (TRASH_SPAM.has(fname)) continue;
+      const base = new Set((baseState[msgId] || []).map(l => l.toLowerCase()));
+      const cur = new Set([...(labelIndex.get(msgId) ?? [])].map(l => l.toLowerCase()));
+      const tagChanged = !setsEqual(tagLabelSet(msgs), base);
+      const labelChanged = !setsEqual(cur, base);
+      if (tagChanged && labelChanged) {
+        conflicts++;
+        reverseOwned.add(msgId);
+      } else if (tagChanged) {
+        reverseOwned.add(msgId);
+      }
+    }
+  }
+
   // Phase 1: messages with labels — replace the managed pm_* tags with exactly the
   // current label set. Non-pm_* tags and pm_* tags of non-selected labels are preserved.
   const phase1Promises = [];
   for (const [msgId, labelNames] of labelIndex) {
+    if (reverseOwned.has(msgId)) continue; // tags won this run — the reverse phase owns it
     const systemMsgs = systemIndex.get(msgId);
     if (!systemMsgs) continue;
 
@@ -383,6 +527,7 @@ async function syncAccount(accountId, progressCallback) {
   const phase2Promises = [];
   for (const [msgId, msgs] of systemIndex) {
     if (labelIndex.has(msgId)) continue;
+    if (reverseOwned.has(msgId)) continue;
     for (const msg of msgs) {
       const current = freshTags.get(msg.id) ?? msg.tags ?? [];
       if (!current.some(k => managedPmKeys.has(k))) continue;
@@ -393,6 +538,69 @@ async function syncAccount(accountId, progressCallback) {
   const phase2Results = await Promise.allSettled(phase2Promises);
   const phase2Failed = phase2Results.filter(r => r.status === 'rejected').length;
 
+  // Phase 3 (reverse sync, opt-in per account): for messages whose tags changed since
+  // the base snapshot, make the Proton labels match the tags. Apply = copy the system
+  // message into Labels/<name> (Bridge: LabelMessages); remove = expunge the copy
+  // inside the label folder (Bridge: UnlabelMessages). Guards: copies only target
+  // folders from getSubFolders(labelsRoot.id); deletes only target ids that were
+  // listed in those label folders. Trash/Spam messages are skipped (Proton strips
+  // labels there by design).
+  let labelsApplied = 0;
+  let labelsRemoved = 0;
+  let reverseFailed = 0;
+  let labelsNoFolder = 0;
+  if (reverseEnabled && baseState && reverseOwned.size > 0) {
+    const applyPromises = [];
+    const removePromises = [];
+    for (const msgId of reverseOwned) {
+      const msgs = systemIndex.get(msgId);
+      if (!msgs) continue;
+      const fname = (msgFolderName.get(msgs[0].id) || '').toLowerCase();
+      if (TRASH_SPAM.has(fname)) continue;
+      const desired = tagLabelSet(msgs); // lowercased eligible label names from tags
+      const current = new Set([...(labelIndex.get(msgId) ?? [])].map(l => l.toLowerCase()));
+      for (const ln of desired) {
+        if (current.has(ln)) continue;
+        const folder = labelFolderByNameLower.get(ln);
+        if (!folder) { labelsNoFolder++; continue; }
+        applyPromises.push(browser.messages.copy([msgs[0].id], folder.id));
+      }
+      for (const ln of current) {
+        if (desired.has(ln)) continue;
+        const copyId = labelCopyIndex.get(`${ln}\0${msgId}`);
+        if (copyId == null) continue;
+        removePromises.push(deletePermanently([copyId]));
+      }
+    }
+    if (applyPromises.length) progressCallback({ status: `Applying ${applyPromises.length} label(s) via Bridge…` });
+    const applyResults = await Promise.allSettled(applyPromises);
+    labelsApplied = applyResults.filter(r => r.status === 'fulfilled').length;
+    reverseFailed += applyResults.filter(r => r.status === 'rejected').length;
+    if (removePromises.length) progressCallback({ status: `Removing ${removePromises.length} label(s) from Proton…` });
+    const removeResults = await Promise.allSettled(removePromises);
+    labelsRemoved = removeResults.filter(r => r.status === 'fulfilled').length;
+    reverseFailed += removeResults.filter(r => r.status === 'rejected').length;
+  }
+
+  // Store the reconciled state as the base for the next run's change detection.
+  // Reverse-owned messages snapshot the tag-derived label set (tags won); all others
+  // snapshot the current label set (forward won / unchanged).
+  if (reverseEnabled) {
+    const newState = {};
+    for (const [msgId, msgs] of systemIndex) {
+      const fname = (msgFolderName.get(msgs[0].id) || '').toLowerCase();
+      if (TRASH_SPAM.has(fname)) continue;
+      if (reverseOwned.has(msgId)) {
+        const s = new Set();
+        for (const ln of tagLabelSet(msgs)) s.add(lowerToActual.get(ln) ?? ln);
+        newState[msgId] = [...s];
+      } else {
+        newState[msgId] = [...(labelIndex.get(msgId) ?? [])];
+      }
+    }
+    await saveSyncState(accountId, newState);
+  }
+
   return {
     labelFolders: labelFolders.length,
     labelsScanned: labelFolders.length,
@@ -401,6 +609,11 @@ async function syncAccount(accountId, progressCallback) {
     messagesUpdated: phase1Promises.length + phase2Promises.length - phase1Failed - phase2Failed,
     messagesFailed: phase1Failed + phase2Failed,
     foldersSkipped,
+    labelsApplied,
+    labelsRemoved,
+    conflicts,
+    reverseFailed,
+    labelsNoFolder,
   };
 }
 

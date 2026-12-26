@@ -28,6 +28,8 @@
     "messagesTagsList",
     "messagesTags",
     "messagesUpdate",
+    "messagesMove",
+    "messagesDelete",
     "storage"
   ],
   "browser_specific_settings": {

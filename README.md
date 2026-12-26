@@ -16,7 +16,8 @@ Synchronizes ProtonMail labels to local Thunderbird tags. Requires **ProtonMail 
 - Shows live progress and a summary in the popup.
 - Remembers your last-used account across sessions.
 - Optionally limit each sync to selected folders and/or labels, per account (remembered across restarts; nothing selected = full sync).
-- Sync is **read-only with respect to ProtonMail** — it only writes Thunderbird-local tags and never touches the server.
+- Optional **reverse sync** (tags → Proton labels), per account and restricted to the selected folders/labels: tagging a message in Thunderbird applies the label in Proton (via Bridge), untagging removes it. Conflicts (both sides changed since the last sync) resolve in favour of the Thunderbird tags.
+- By default the sync is **read-only with respect to ProtonMail** — it only writes Thunderbird-local tags and never touches the server. Reverse sync is the opt-in exception.
 - Auto-update support — this requires signature checking disabled in Thunderbird settings as this extension is not registered with addons.thunderbird.net.
 
 ---
@@ -43,7 +44,7 @@ Synchronizes ProtonMail labels to local Thunderbird tags. Requires **ProtonMail 
 
 1. Click the **Sync ProtonMail Labels** button in the Thunderbird toolbar.
 2. Select your ProtonMail Bridge account from the dropdown.
-3. Optionally tick the **folders** and **labels** to sync below the dropdown (none checked = sync everything). The selection is remembered per account.
+3. Optionally tick the **folders** and **labels** to sync below the dropdown (none checked = sync everything). The selection is remembered per account. Optionally enable **Also sync tags → Proton labels** (this writes to Proton via Bridge).
 4. Click **Sync now**.
 
 The popup shows live progress and a summary when the sync finishes:
@@ -66,7 +67,7 @@ The extension looks for a top-level IMAP folder named **`Labels`** (case-insensi
 
 ## Known limitations
 
-- **One-way sync only.** Tags are not written back to ProtonMail labels.
+- **Forward sync by default.** Tags are not written back to ProtonMail labels unless the per-account reverse-sync toggle is enabled. Reverse sync skips Trash/Spam (Proton strips labels there by design), needs the `Labels/<name>` folder to exist locally, and resolves conflicts in favour of Thunderbird tags via a capped per-account snapshot (no application timestamps exist on either side; over 20,000 scanned messages the snapshot is skipped and labels win).
 - **Bridge required.** Does not work without ProtonMail Bridge running locally.
 - **No automatic sync.** Each run is a full scan triggered manually from the popup.
 - **Nested label folders not supported.** Only direct children of `Labels` are used; sub-folders are ignored.
@@ -163,7 +164,13 @@ ProtonMail Bridge exposes labels as IMAP subfolders: a message tagged "Work" in 
 #### Sync phases
 
 - **Phase 1 — apply:** for each message in `labelIndex` that also appears in `systemIndex`, compute `desired = nonPmTags + tagKeys` and update only if the tag set changed. All updates run with `Promise.allSettled`.
-- **Phase 2 — strip:** for each message in `systemIndex` not in `labelIndex`, remove any `pm_*` tags. All updates run with `Promise.allSettled`.
+- **Phase 2 — strip:** for each message in `systemIndex` not in `labelIndex`, remove any managed `pm_*` tags. All updates run with `Promise.allSettled`.
+
+#### Reverse sync (tags → labels) and conflict resolution
+
+- Opt-in per account (`reverseSyncEnabled` in `storage.local`, default off); the startup auto-sync respects it too. When off, the extension stays read-only w.r.t. ProtonMail.
+- **Apply a label:** `messages.copy([msgId], labelFolderId)` into `Labels/<name>` (Bridge: `LabelMessages`). **Remove a label:** permanent `messages.delete` of the message's copy inside the label folder (Bridge: `UnlabelMessages`; expunge). Guards: copies only target folders from `getSubFolders(labelsRoot.id)`; deletes only target ids that were listed in those label folders; Trash/Spam messages are skipped.
+- **Direction/conflicts:** neither Thunderbird tags nor Proton labels store application timestamps, so each run does change detection against a per-account snapshot (`syncState[accountId]`: `headerMessageId → [labelName, …]`, written at the end of every run, capped at 20,000 entries). Per message: only tags changed since the base → tags win (phase 3 applies/removes labels); only labels changed → labels win (phases 1–2); both changed → conflict, tags win, counted in the summary. No snapshot (first run after enabling, or over the cap) → forward-only, labels win.
 
 #### Permissions used
 
@@ -176,4 +183,6 @@ See [manifest.json](src/manifest.json)
 | `messagesTagsList` | Read the existing tag list |
 | `messagesTags` | Create and manage tags |
 | `messagesUpdate` | Write tags back to messages |
-| `storage` | Remember the last-selected account across popup opens |
+| `messagesMove` | Reverse sync: copy a message into `Labels/<name>` to apply a label |
+| `messagesDelete` | Reverse sync: expunge the label-folder copy to remove a label |
+| `storage` | Remember the last-selected account, folder/label selections, and toggles across popup opens |
